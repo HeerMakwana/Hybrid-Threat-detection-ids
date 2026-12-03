@@ -1,288 +1,503 @@
-"""Run the trained model on simulation data and generate alerts."""
+"""Replay existing labeled CSV data through the repository's IDS and alert pipeline.
+
+This reuses the repository's trained network/SQLi models and AlertProcessor.
+It writes JSONL events to the Windows path monitored by the Wazuh agent.
+"""
+
+from __future__ import annotations
+
 import argparse
-import json
-import os
-import re
-import warnings
-import pandas as pd
-import numpy as np
 from datetime import datetime, timezone
-from model_loader import load_model_artifact
-from threat_intelligence.abuseipdb import AbuseIPDBProvider
-from threat_intelligence.base import ThreatIntelligenceService
-from threat_intelligence.cache import cache_from_environment
-from threat_intelligence.assessment import IOCMatcher, assess_threat
-from threat_intelligence.opencti import OpenCTIProvider
-from threat_intelligence.otx import OTXProvider
-from threat_intelligence.virustotal import VirusTotalProvider
-from siem.wazuh_forwarder import (
-    WazuhForwarder,
-    WazuhForwardingError,
+from itertools import cycle
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+import pandas as pd
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from multi_domain_ids.alert_pipeline import AlertProcessor, JsonlAlertSink
+from multi_domain_ids.dataset_loaders import SQLI_FEATURE_COLUMNS
+from multi_domain_ids.feature_extractor import CICIDS_FEATURES
+from multi_domain_ids.domains import NetworkSecurityPipeline
+from multi_domain_ids.service import MultiDomainDetectionService
+from multi_domain_ids.sqli_model import load_sqli_model
+from multi_domain_ids.threat_intelligence.factory import (
+    build_threat_intelligence_service,
 )
-from live_traffic_simulator import run_live_simulation
-from feature_schema import align_feature_frame
 
-warnings.filterwarnings("ignore", message="`sklearn.utils.parallel.delayed` should be used with `sklearn.utils.parallel.Parallel`.*")
-warnings.filterwarnings("ignore", message="X has feature names, but RobustScaler was fitted without feature names")
 
-FEATURE_ALIASES = {
-    "flow duration": "Flow Duration",
-    "total fwd packets": "Total Fwd Packets",
-    "total backward packets": "Total Backward Packets",
-    "total length of fwd packets": "Total Length of Fwd Packets",
-    "total length of bwd packets": "Total Length of Bwd Packets",
-    "fwd packet length max": "Fwd Packet Length Max",
-    "fwd packet length min": "Fwd Packet Length Min",
-    "fwd packet length mean": "Fwd Packet Length Mean",
-    "fwd packet length std": "Fwd Packet Length Std",
-    "bwd packet length max": "Bwd Packet Length Max",
-    "bwd packet length min": "Bwd Packet Length Min",
-    "bwd packet length mean": "Bwd Packet Length Mean",
-    "bwd packet length std": "Bwd Packet Length Std",
-    "flow bytes/s": "Flow Bytes/s",
-    "flow bytes per second": "Flow Bytes/s",
-    "flow packets/s": "Flow Packets/s",
-    "flow packets per second": "Flow Packets/s",
-    "packet length mean": "Packet Length Mean",
-    "packet length std": "Packet Length Std",
-}
+DEFAULT_MODEL = PROJECT_ROOT / "models" / "final_model.joblib"
+DEFAULT_SQLI_MODEL = PROJECT_ROOT / "models" / "sqli_model.joblib"
+DEFAULT_DATA = Path.home() / "Downloads" / "simulation_data.csv"
+DEFAULT_OUTPUT = Path(r"C:\ProgramData\MultiDomainIDS\ids_alerts.jsonl")
 
-NETWORK_METADATA_ALIASES = {
-    "source_ip": {"source ip", "src ip", "source_ip", "src"},
-    "destination_ip": {"destination ip", "dst ip", "destination_ip", "dst"},
-    "source_port": {"source port", "src port", "source_port", "sport"},
-    "destination_port": {"destination port", "dst port", "destination_port", "dport"},
-    "protocol": {"protocol", "proto"},
+
+SCENARIO_FILTERS = {
+    "mixed": None,
+    "portscan": ("portscan",),
+    "ddos": ("ddos",),
+    "bruteforce": (
+        "ftp-patator",
+        "ssh-patator",
+        "brute force",
+        "web attack - brute force",
+    ),
+    "dos": (
+        "dos ",
+        "dos hulk",
+        "dos goldeneye",
+        "dos slowloris",
+        "dos slowhttptest",
+    ),
+    "attackburst": "__ATTACKS_ONLY__",
+    "sqli": "__SQLI__",
 }
 
 
-def _normalize(name):
-    return re.sub(r"\s+", " ", str(name).strip().lower())
+def normalize_label(value):
+    return str(value).strip().lower()
 
 
-def find_label_column(df):
-    """Find the label column in the dataframe."""
-    candidates = [c for c in df.columns if _normalize(c) in {"label", "class", "attack", "target"}]
-    if candidates:
-        return candidates[0]
-    return None  # May not exist in simulation data
+def find_label_column(columns):
+    accepted = {"label", "class", "attack", "target", "type attack"}
+    return next(
+        (column for column in columns if normalize_label(column) in accepted),
+        None,
+    )
 
 
-def extract_network_metadata(record):
-    """Extract optional network identifiers without adding them to ML features."""
-    normalized = {_normalize(column): record[column] for column in record.index}
-    metadata = {}
-    for field, aliases in NETWORK_METADATA_ALIASES.items():
-        value = next((normalized[_normalize(alias)] for alias in aliases if _normalize(alias) in normalized), None)
-        if pd.isna(value):
-            value = None
-        if field in {"source_port", "destination_port"} and value is not None:
-            try:
-                value = int(value)
-            except (TypeError, ValueError):
-                pass
-        metadata[field] = value
-    return metadata
+def repeat_frame(frame, limit):
+    if frame.empty:
+        return frame
+
+    if limit is not None:
+        if limit <= 0:
+            return frame.head(0)
+        if len(frame) >= limit:
+            return frame.head(limit)
+
+    source_rows = list(frame.itertuples(index=False, name=None))
+    rows = []
+    for row in cycle(source_rows):
+        rows.append(row)
+        if limit is not None and len(rows) >= limit:
+            break
+
+    return pd.DataFrame(rows, columns=frame.columns)
 
 
-def align_cicids_columns(df, feature_columns):
-    """Align columns to match training features."""
-    return align_feature_frame(df, feature_columns)
+def load_demo_rows(data_path, scenario="mixed", limit=None):
+    data_path = Path(data_path)
+    if not data_path.is_file():
+        raise FileNotFoundError(f"Dataset CSV was not found: {data_path}")
+
+    frame = pd.read_csv(data_path)
+    frame = frame.rename(
+        columns={str(column): str(column).strip() for column in frame.columns}
+    )
+
+    if scenario not in SCENARIO_FILTERS:
+        raise ValueError(f"Unknown scenario: {scenario}")
+
+    label_column = find_label_column(frame.columns)
+
+    if scenario == "sqli":
+        if label_column is None:
+            raise ValueError(
+                "SQLi scenario requires a label column such as "
+                "'Type Attack', 'Label', or 'target'."
+            )
+        filtered = frame
+
+    elif label_column and SCENARIO_FILTERS[scenario] == "__ATTACKS_ONLY__":
+        filtered = frame[
+            ~frame[label_column]
+            .astype(str)
+            .str.strip()
+            .str.upper()
+            .isin({"BENIGN", "NORMAL"})
+        ]
+        if filtered.empty:
+            raise ValueError(
+                "The selected dataset contains no non-benign rows for attackburst."
+            )
+
+    elif label_column and SCENARIO_FILTERS[scenario]:
+        labels = SCENARIO_FILTERS[scenario]
+        filtered = frame[
+            frame[label_column]
+            .astype(str)
+            .str.lower()
+            .apply(lambda value: any(label in value for label in labels))
+        ]
+        if filtered.empty:
+            raise ValueError(
+                f"No rows matched scenario '{scenario}' in label column "
+                f"'{label_column}'."
+            )
+    else:
+        filtered = frame
+
+    filtered = filtered.reset_index(drop=True)
+    return repeat_frame(filtered, limit)
 
 
-def run_simulation(model_path, data_path, alert_file, threshold=None, threat_intel_service=None,wazuh_forwarder=None,):
-    print(f"Loading model: {model_path}", flush=True)
-    artifact = load_model_artifact(model_path)
-    model = artifact["model"]
-    scaler = artifact["scaler"]
-    feature_columns = artifact["feature_columns"]
-    threshold = artifact.get("threshold", 0.5) if threshold is None else threshold
-    threshold = float(threshold)
-    
-    print(f"Model type: {artifact.get('model_type', 'unknown')}", flush=True)
-    print(f"Detection threshold: {threshold:.4f}", flush=True)
-    if threat_intel_service is None:
-        threat_intel_service = ThreatIntelligenceService.from_environment([
-            AbuseIPDBProvider(), VirusTotalProvider(), OTXProvider(), OpenCTIProvider(),
-        ], cache=cache_from_environment())
-    
-    print(f"Loading simulation data: {data_path}", flush=True)
-    df = pd.read_csv(data_path)
-    print(f"Loaded {len(df)} records from simulation data", flush=True)
-    label_col = find_label_column(df)
-    actual = None
-    if label_col is not None:
-        normalized_labels = df[label_col].astype(str).str.strip().str.lower()
-        actual = (~normalized_labels.isin({"benign", "normal", "0"})).to_numpy(dtype=np.int8)
-    
-    # Preprocess data
-    X = align_cicids_columns(df, feature_columns)
-    
-    # Sanitize numeric values
-    X = X.replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    X = X.clip(lower=-1e12, upper=1e12)
-    
-    # Scale features
-    X_scaled = scaler.transform(X.to_numpy(dtype=np.float32, copy=False))
-    print(f"Features scaled: shape {X_scaled.shape}", flush=True)
-    
-    # Make predictions
-    probabilities = model.predict_proba(X_scaled)[:, 1]
-    predictions = (probabilities >= threshold).astype(np.int8)
-    print(f"Predictions complete", flush=True)
-    
-    # Generate alerts for anomalies (predictions >= threshold)
-    alerts = []
-    benign_count = 0
-    anomaly_count = 0
-    
-    os.makedirs(os.path.dirname(alert_file) or ".", exist_ok=True)
-    
-    with open(alert_file, "w", encoding="utf-8") as f:
-        for idx, (pred, prob) in enumerate(zip(predictions, probabilities)):
-            if pred == 1:  # Anomaly detected
-                anomaly_count += 1
-                metadata = extract_network_metadata(df.iloc[idx])
-                alert = {
-                    "alert_id": f"sim-alert-{idx}-{int(datetime.now(timezone.utc).timestamp())}",
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "record_index": int(idx),
-                    "predicted_label": "ANOMALY",
-                    "confidence": float(prob),
-                    "threshold": float(threshold),
-                    "model_type": artifact.get("model_type", "unknown"),
-                }
-                alert.update(metadata)
-                provider_results = {}
-                for field in ("source_ip", "destination_ip"):
-                    ip = metadata.get(field)
-                    if ip and ip not in provider_results:
-                        provider_results[ip] = threat_intel_service.lookup(ip)
-                alert["threat_intelligence"] = {field: provider_results.get(metadata.get(field), {}) for field in ("source_ip", "destination_ip") if metadata.get(field)}
-                flattened_results = {}
-                for results in provider_results.values():
-                    for provider, result in results.items():
-                        flattened_results[f"{provider}:{result.get('ip', 'unknown')}"] = result
-                alert["ioc_matches"] = IOCMatcher().match(alert, flattened_results)
-                alert["threat_confidence"] = assess_threat(alert, flattened_results, alert["ioc_matches"])
+def get_ground_truth(row):
+    label_column = find_label_column(row.index)
+    if label_column is None:
+        return "unknown"
+    return str(row.get(label_column, "unknown"))
 
-                if wazuh_forwarder is not None:
-                    try:
-                        wazuh_forwarder.send_alert(alert)
 
-                        alert["wazuh_forwarded"] = True
+def infer_attack_type(row):
+    label = get_ground_truth(row).strip().lower()
 
-                        print(
-                            f"WAZUH [{idx}]: "
-                            "Alert forwarded successfully"
-                            )
+    if "portscan" in label or "scanning" in label or "port scan" in label:
+        return "port_scan"
+    if "patator" in label or "brute force" in label or "bruteforce" in label:
+        return "brute_force_login"
+    if "sql injection" in label or "sqli" in label or "malicious" in label:
+        return "sql_injection"
+    if "ddos" in label:
+        return "ddos"
+    if "dos " in label:
+        return "denial_of_service"
+    if "benign" in label or "normal" in label:
+        return "benign"
+    return "suspicious_network_activity"
 
-                    except WazuhForwardingError as exc:
 
-                        alert["wazuh_forwarded"] = False
+def resolve_project_path(value):
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    return PROJECT_ROOT / path
 
-                        print(
-                            f"WAZUH [{idx}]: "
-                            f"Forwarding failed - {exc}"
-                        )
 
-                alerts.append(alert)
-                f.write(json.dumps(alert) + "\n")
-                print(f"ALERT [{idx}]: Anomaly detected with confidence {prob:.4f}")
+def print_banner(scenario, source_path, total_rows, delay, output_path):
+    print("+--------------------------------------------------+")
+    print("|             LIVE TRAFFIC SIMULATOR               |")
+    print("+--------------------------------------------------+")
+    print(f"Scenario : {scenario}")
+    print(f"Source   : {source_path}")
+    print(f"Flows    : {total_rows}")
+    print(f"Delay    : {delay} seconds")
+    print(f"Wazuh log: {output_path}")
+    print("+--------------------------------------------------+")
+
+
+def run_live_simulation(
+    model_path,
+    data_path,
+    output_path,
+    scenario="mixed",
+    delay=0.5,
+    limit=None,
+    threshold=None,
+    alerts_only=False,
+    overwrite=False,
+    target_alerts=None,
+):
+    model_path = resolve_project_path(model_path)
+    data_path = Path(data_path).expanduser()
+    output = Path(output_path)
+
+    if not model_path.is_file():
+        raise FileNotFoundError(f"Trained network model was not found: {model_path}")
+    if delay < 0:
+        raise ValueError("--delay cannot be negative.")
+    if limit is not None and limit < 0:
+        raise ValueError("--limit cannot be negative.")
+    if target_alerts is not None and target_alerts <= 0:
+        raise ValueError("--target-alerts must be greater than zero.")
+
+    # Ensure the Wazuh agent's monitored directory exists before opening JSONL.
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if overwrite and output.exists():
+        output.unlink()
+
+    processor = AlertProcessor(
+        JsonlAlertSink(output),
+        threat_intelligence=build_threat_intelligence_service(),
+    )
+
+    network = NetworkSecurityPipeline(
+        model_path=str(model_path)
+    ).load_pretrained_model()
+
+    if threshold is not None:
+        network.threshold = float(threshold)
+
+    sqli = None
+    sqli_path = DEFAULT_SQLI_MODEL
+    if scenario == "sqli" and sqli_path.is_file():
+        sqli = load_sqli_model(sqli_path)
+
+    service = MultiDomainDetectionService(
+        processor,
+        network=network,
+        sqli=sqli,
+    )
+
+    rows = load_demo_rows(data_path, scenario=scenario, limit=limit)
+
+    if scenario == "sqli" and sqli is None:
+        raise RuntimeError(
+            "SQLi replay requires the existing model artifact: "
+            f"{sqli_path}"
+        )
+
+    print_banner(scenario, data_path, len(rows), delay, output)
+    print(f"[INFO] Network detector threshold: {network.threshold:.4f}")
+    if scenario == "sqli":
+        print(f"[INFO] SQLi detector threshold: {sqli.threshold:.4f}")
+    print("[INFO] Every evaluated event is passed through the existing alert pipeline.")
+    print("[INFO] JSONL output is the file monitored by the Windows Wazuh agent.")
+
+    row_items = list(rows.iterrows())
+    if not row_items:
+        print("[WARN] No rows available for replay.")
+        return
+
+    max_iterations = target_alerts * 10 if target_alerts is not None else len(row_items)
+    row_iterator = cycle(row_items) if target_alerts is not None else iter(row_items)
+
+    suspicious_detections = 0
+    evaluated_events = 0
+    stop_requested = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stop_requested
+        stop_requested = True
+        print("\n[INFO] Stop requested; finishing the current event...")
+
+    previous_handler = signal.signal(signal.SIGINT, request_stop)
+
+    try:
+        for index, (_, row) in enumerate(row_iterator, start=1):
+            if stop_requested:
+                break
+
+            ground_truth = get_ground_truth(row)
+            attack_type = infer_attack_type(row)
+
+            event = {
+                "event_id": f"simulation-{index}",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "event_source": "simulation",
+                "hostname": os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME"),
+                "simulation_scenario": scenario,
+                "simulation_ground_truth": ground_truth,
+                "attack_name": attack_type,
+            }
+
+            if "Destination Port" in row.index and pd.notna(row["Destination Port"]):
+                event["destination_port"] = int(row["Destination Port"])
+
+            if scenario == "sqli":
+                missing = [
+                    column
+                    for column in SQLI_FEATURE_COLUMNS
+                    if column not in row.index
+                ]
+                if missing:
+                    raise RuntimeError(
+                        f"SQLi replay is missing supported feature columns: {missing}"
+                    )
+
+                features = pd.DataFrame(
+                    [[row[column] for column in SQLI_FEATURE_COLUMNS]],
+                    columns=SQLI_FEATURE_COLUMNS,
+                )
+                records = service.detect_sqli_features(
+                    event,
+                    features,
+                    evidence=[
+                        {
+                            "signal": "actual_sqli_feature_row",
+                            "description": (
+                                "Actual 26-feature SQLi dataset row; "
+                                f"source label was {ground_truth}."
+                            ),
+                        }
+                    ],
+                )
             else:
-                benign_count += 1
-    
-    # Print summary
-    print("\n" + "="*60)
-    print("SIMULATION SUMMARY")
-    print("="*60)
-    print(f"Total records processed: {len(df)}")
-    print(f"Benign records: {benign_count}")
-    print(f"Anomalies detected: {anomaly_count}")
-    predicted_rate = anomaly_count / max(1, len(df))
-    print(f"Predicted anomaly rate: {predicted_rate * 100:.2f}%")
-    confusion = None
-    if actual is not None:
-        true_positive = int(((predictions == 1) & (actual == 1)).sum())
-        false_positive = int(((predictions == 1) & (actual == 0)).sum())
-        false_negative = int(((predictions == 0) & (actual == 1)).sum())
-        true_negative = int(((predictions == 0) & (actual == 0)).sum())
-        confusion = {
-            "label_column": label_col,
-            "true_positive": true_positive,
-            "false_positive": false_positive,
-            "false_negative": false_negative,
-            "true_negative": true_negative,
-            "recall": true_positive / max(1, true_positive + false_negative),
-            "false_positive_rate": false_positive / max(1, false_positive + true_negative),
-        }
-        print(f"Ground-truth label column: {label_col}")
-        print(f"False negatives: {false_negative}")
-    print(f"Alerts written to: {alert_file}")
-    print("="*60 + "\n")
-    
-    # Save simulation results JSON
-    results = {
-        "simulation_data_file": data_path,
-        "model_file": model_path,
-        "model_type": artifact.get("model_type", "unknown"),
-        "threshold": float(threshold),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "total_records": int(len(df)),
-        "benign_records": int(benign_count),
-        "anomalies_detected": int(anomaly_count),
-        "predicted_anomaly_rate": float(predicted_rate),
-        "detection_rate": float(predicted_rate),
-        "alert_file": alert_file,
-        "alerts": alerts,
-    }
-    if confusion is not None:
-        results["ground_truth"] = confusion
-    
-    results_file = os.path.join(os.path.dirname(alert_file) or ".", "simulation_results.json")
-    with open(results_file, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2)
-    print(f"Saved results to: {results_file}")
+                missing = [
+                    column for column in CICIDS_FEATURES if column not in row.index
+                ]
+                if missing:
+                    raise RuntimeError(
+                        f"Network replay is missing supported model features: {missing}"
+                    )
+
+                features = pd.DataFrame(
+                    [[row[column] for column in CICIDS_FEATURES]],
+                    columns=CICIDS_FEATURES,
+                )
+                evidence = [
+                    {
+                        "signal": "network_model_features",
+                        "description": (
+                            "Event contains the 17 preserved CICIDS network "
+                            "model features."
+                        ),
+                    }
+                ]
+                records = service.detect_network(event, features, evidence=evidence)
+
+            evaluated_events += 1
+
+            if not records:
+                print(f"[WARN] FLOW #{index:03d}: detector returned no alert record.")
+                continue
+
+            record = records[0]
+            predicted = record.get("model_prediction", "unknown")
+            probability = record.get("attack_probability")
+            confidence = record.get("confidence_score")
+            severity = record.get("severity", "unknown")
+
+            if predicted == "suspicious":
+                suspicious_detections += 1
+
+            # --alerts-only changes console output only. The existing service
+            # still processes and writes all evaluated events to JSONL.
+            if not alerts_only or predicted == "suspicious":
+                print(f"[{time.strftime('%H:%M:%S')}] FLOW #{index:03d}")
+                print(f"  Ground truth       : {ground_truth}")
+                print(f"  Model prediction   : {predicted}")
+                if probability is not None:
+                    print(f"  Attack probability : {float(probability):.4f}")
+                else:
+                    print("  Attack probability : unavailable")
+                if confidence is not None:
+                    print(f"  Confidence         : {float(confidence):.4f}")
+                else:
+                    print("  Confidence         : unavailable")
+                print(f"  Severity           : {severity}")
+                print(f"  Wazuh JSONL        : {output}")
+
+            if target_alerts is not None and suspicious_detections >= target_alerts:
+                break
+
+            if (
+                target_alerts is not None
+                and index >= max_iterations
+                and suspicious_detections < target_alerts
+            ):
+                print(
+                    f"[WARN] Reached {index} replayed rows with only "
+                    f"{suspicious_detections} suspicious detections."
+                )
+                break
+
+            if delay > 0:
+                time.sleep(delay)
+
+    finally:
+        signal.signal(signal.SIGINT, previous_handler)
+
+    print("\n========== SIMULATION SUMMARY ==========")
+    print(f"Events evaluated       : {evaluated_events}")
+    print(f"Suspicious detections  : {suspicious_detections}")
+    print(f"JSONL output file      : {output}")
+    if output.exists():
+        print(f"JSONL file size        : {output.stat().st_size} bytes")
+    print("========================================")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run simulation on model")
-    parser.add_argument("--model", default="models/final_model.joblib", help="Path to trained model")
-    parser.add_argument("--data", default="data/simulation_data.csv", help="Path to simulation data CSV")
-    parser.add_argument("--alert-file", default="logs/live_security_events.jsonl", help="Output file for Wazuh JSON events")
-    parser.add_argument("--threshold", type=float, default=None, help="Detection threshold (uses model default if not set)")
-    parser.add_argument("--legacy-batch", action="store_true", help="Use the legacy batch simulation path")
-    parser.add_argument("--demo-rows", type=int, default=100, help="Number of replay rows to process in demo mode")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Replay labeled CSV data through the existing IDS and write "
+            "JSONL events for Wazuh."
+        )
+    )
+    parser.add_argument(
+        "--model",
+        default=str(DEFAULT_MODEL),
+        help="Path to the existing trained network model artifact.",
+    )
+    parser.add_argument(
+        "--data",
+        default=str(DEFAULT_DATA),
+        help="Path to the labeled CICIDS or SQLi CSV.",
+    )
+    parser.add_argument(
+        "--output",
+        default=str(DEFAULT_OUTPUT),
+        help=(
+            "JSONL output file monitored by the Wazuh Windows agent "
+            "(default: C:\\ProgramData\\MultiDomainIDS\\ids_alerts.jsonl)."
+        ),
+    )
+    parser.add_argument(
+        "--scenario",
+        default="mixed",
+        choices=sorted(SCENARIO_FILTERS),
+        help="Dataset scenario to replay.",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.5,
+        help="Delay between flows in seconds.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional number of dataset rows to replay.",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="Optional override for the existing network model threshold.",
+    )
+    parser.add_argument(
+        "--alerts-only",
+        action="store_true",
+        help=(
+            "Print only suspicious detections to the console. "
+            "All events are still processed and written to JSONL."
+        ),
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Truncate the JSONL output file before starting.",
+    )
+    parser.add_argument(
+        "--target-alerts",
+        type=int,
+        default=None,
+        help="Stop after the requested number of suspicious detections.",
+    )
+
     args = parser.parse_args()
-    
-    if args.legacy_batch:
-        wazuh_forwarder = WazuhForwarder.from_environment()
 
-        if wazuh_forwarder is not None:
-            print(
-                "Wazuh SIEM forwarding enabled: "
-                f"{wazuh_forwarder.host}:"
-                f"{wazuh_forwarder.port}"
-            )
-        else:
-            print("Wazuh SIEM forwarding disabled.")
-
-        run_simulation(args.model, args.data, args.alert_file, args.threshold, wazuh_forwarder=wazuh_forwarder)
-        return
-
-    print("Running replay-based traffic demo for Wazuh.")
     run_live_simulation(
         model_path=args.model,
         data_path=args.data,
-        output_path=args.alert_file,
-        scenario="mixed",
-        delay=0.0,
-        limit=args.demo_rows,
+        output_path=args.output,
+        scenario=args.scenario,
+        delay=args.delay,
+        limit=args.limit,
         threshold=args.threshold,
-        alerts_only=False,
-        overwrite=True,
-        target_alerts=None,
+        alerts_only=args.alerts_only,
+        overwrite=args.overwrite,
+        target_alerts=args.target_alerts,
     )
+
 
 if __name__ == "__main__":
     main()

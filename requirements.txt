@@ -1,11 +1,8 @@
-pandas
-numpy
-scikit-learn==1.9.0
-imbalanced-learn
-joblib==1.5.3
-pyshark
-xgboost
-lightgbm==4.7.0
-catboost
-requests
-pytest
+# Dataset parsing uses pandas/stdlib; threat-intelligence HTTP providers use requests.
+pandas>=2.0.0
+numpy>=1.24.0
+scikit-learn>=1.3.0
+lightgbm>=4.0.0
+joblib>=1.5.0
+requests>=2.31.0
+pytest>=7.0.0
