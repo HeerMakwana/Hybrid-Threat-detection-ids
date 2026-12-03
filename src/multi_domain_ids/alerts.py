@@ -11,6 +11,9 @@ from .mitre import map_mitre_attack
 from .severity import assess_severity
 
 _OPTIONAL_FIELDS = (
+    "event_source",
+    "simulation_scenario",
+    "simulation_ground_truth",
     "source_ip",
     "destination_ip",
     "source_port",
@@ -28,6 +31,15 @@ _OPTIONAL_FIELDS = (
     "sha1",
     "sha256",
     "attack_probability",
+    "process_name",
+    "process_id",
+    "process_path",
+    "command_line",
+    "parent_process",
+    "application",
+    "query",
+    "dns_query",
+    "http_status",
 )
 
 
@@ -108,6 +120,34 @@ def normalize_alert(
         normalized["explanation"]["immediate_action"],
         normalized["explanation"]["containment_recommendation"],
     ]
+    normalized["attack_title"] = normalized["explanation"]["alert_title"]
+    normalized["potential_impact"] = normalized["explanation"]["potential_impact"]
+    normalized["immediate_action"] = normalized["explanation"]["immediate_action"]
+    normalized["evidence_summary"] = " | ".join(
+        str(item.get("description") or item.get("signal") or item)
+        if isinstance(item, dict)
+        else str(item)
+        for item in evidence_items
+    )
+
+    mitre = normalized["mitre_attack"]
+    normalized["mitre_technique_ids"] = ",".join(
+        str(item["technique_id"]) for item in mitre if item.get("technique_id")
+    )
+    normalized["mitre_technique_names"] = ",".join(
+        str(item["technique_name"]) for item in mitre if item.get("technique_name")
+    )
+
+    matches = normalized["threat_intelligence"].get("ioc_matches", [])
+    assessment = normalized["threat_intelligence"].get("assessment", {})
+    normalized["ioc_match_count"] = len(matches) if isinstance(matches, list) else 0
+    normalized["threat_assessment_status"] = (
+        str(assessment.get("status"))
+        if isinstance(assessment, dict) and assessment.get("status")
+        else str(normalized["threat_intelligence"].get("status", "unknown"))
+    )
+    if isinstance(assessment, dict) and assessment.get("score") is not None:
+        normalized["threat_assessment_score"] = _confidence(assessment["score"])
     return normalized
 
 

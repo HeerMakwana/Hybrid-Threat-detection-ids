@@ -1,256 +1,194 @@
-# Hybrid ML-Based Intrusion Detection System (IDS)
+# Multi-Domain Hybrid IDS
 
-A flow-based ensemble IDS for live packet capture, replay, and Wazuh delivery. The production artifact is calibrated on the included CIC-UNSW-NB15 2024 dataset and uses one shared 17-feature contract across training and inference.
+This repository implements a modular intrusion detection system designed around six detection domains:
 
-## Features
+- Network security
+- Database and application security
+- Host and endpoint security
+- Authentication and identity security
+- DNS security
+- IoT security
 
-- **5-Estimator Hybrid Ensemble**: LightGBM (2x) + Random Forest + Extra Trees + Calibrated SGD
-- **Stacking Meta-Learner**: LogisticRegression trained on calibrated base estimator probabilities
-- **Cost-Sensitive Learning**: Scale-pos-weight for LightGBM to handle class imbalance
-- **Probability Calibration**: Isotonic/Platt scaling for reliable prediction confidence
-- **Production-Ready**: Optimized threshold tuning, low false alarm rate
-- **Scalable**: Handles 2.8M+ training samples with chunked CSV loading and float32 casting
+The project preserves the legacy network model and provides a Wazuh-oriented JSONL alert pipeline. Wazuh is the intended user-facing monitoring platform; this repository does not add a website or dashboard.
 
-## Performance Metrics
+## Repository structure
 
-| Metric | Value |
-|--------|-------|
-| Accuracy | 98.15% |
-| Precision | 92.55% |
-| Recall (Detection Rate) | 98.54% |
-| F1 Score | 95.45% |
-| False Positive Rate | 1.95% |
-| ROC-AUC | 0.9984 |
+- `src/multi_domain_ids/ensemble.py` – legacy-inspired soft-voting hybrid network ensemble
+- `src/multi_domain_ids/domains.py` – domain-specific detection pipelines
+- `src/multi_domain_ids/dataset_loaders.py` – schema-specific dataset readers and preprocessing
+- `dataset_manifest.json` – inspected source paths, schemas, labels, domains, and status
+- `docs/DATASET_INVENTORY.md` – recursively discovered Downloads datasets and processing limits
+- `docs/MODEL_TRAINING_AND_EVALUATION.md` – existing artifact contracts, measured metrics, and limits
+- `docs/THREAT_INTELLIGENCE.md` – provider configuration, privacy guard, and verification limits
+- `docs/WAZUH_DEPLOYMENT_AND_VALIDATION.md` – local config checks and the blocked end-to-end steps
+- `src/multi_domain_ids/threat_intel.py` – deterministic threat intelligence scoring
+- `src/multi_domain_ids/threat_intelligence/` – preserved AbuseIPDB, VirusTotal, OTX, and OpenCTI providers, IOC matching, caching, and reputation assessment
+- `src/multi_domain_ids/alert_pipeline.py` – normalized alert records, optional TI enrichment, correlation, and JSONL output
+- `src/multi_domain_ids/service.py` – inference-to-alert integration for the real network model and actual-data SQLi model
+- `wazuh/` – example JSON decoder, rules, and agent JSONL collection configuration
+- `docs/BEGINNER_GUIDE.md` – setup, model training, provider configuration, and Wazuh handoff
+- `src/multi_domain_ids/cli.py` – training and evaluation entry points
+- `src/multi_domain_ids/auth_processing.py` – resumable streaming aggregation for LANL authentication data
+- `tests/test_ids.py` and `tests/test_dataset_loaders.py` – core and dataset-loader tests
 
-## Quick Start
+## Phase 1: Network IDS migration
 
-### 1. Installation
+This repository now includes the original, pre-trained network IDS artifact from the earlier project and uses it as the `NetworkSecurityPipeline` implementation.
+
+The actual legacy artifact is loaded through the preserved compatibility loader at [src/multi_domain_ids/model_loader.py](src/multi_domain_ids/model_loader.py), which maps the legacy sklearn global required by the saved joblib file. The model is expected at `models/final_model.joblib` in this repository and can also fall back to the reference project location under `../Hybrid-Threat-detection-ids-main/models/final_model.joblib` if needed.
+
+### Network model contract
+
+- Model artifact: `models/final_model.joblib`
+- Model type: `hybrid_voting_5ensemble_v3`
+- Scaler: `RobustScaler`
+- Feature ordering: exact 17-feature CICIDS schema preserved in the same order as the old project
+- Threshold: preserved from the saved artifact (`0.21` in the original model)
+- Loader: `src/multi_domain_ids/model_loader.py`
+- Feature extractor: `src/multi_domain_ids/feature_extractor.py`
+- Inference wrapper: `src/multi_domain_ids/domains.py` (`NetworkSecurityPipeline`)
+
+### Important constraints
+
+- The original project is left intact; the new repository consumes a copy of the trained artifact.
+- The legacy network model is not retrained.
+- No benchmark claims are introduced beyond measured outputs from the local data/evaluation.
+- The host, identity, DNS, and IoT production detector/model acceptance remains incomplete.
+
+## Quick start
 
 ```bash
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
+pip install -e .
+python -m pytest
+python -m multi_domain_ids.cli train-demo
 ```
 
-### 2. Load and Use the Pre-trained Model
+`train-demo` is explicitly synthetic/demo behavior. Train the SQLi model using the actual combined CSV with:
+
+```powershell
+python -m multi_domain_ids.cli train-sqli `
+  --dataset "C:\path\to\Normal &Malicious SQLi.csv" `
+  --model-out "models\sqli_model_candidate.joblib"
+```
+
+The evaluator uses a group split by exact feature vector and removes vectors with contradictory labels before fitting. It writes a new local artifact; training refuses to replace an existing model unless `--overwrite` is explicitly supplied. Existing models and `*.joblib` artifacts are ignored by Git.
+
+## Example usage
 
 ```python
-import joblib
-import numpy as np
+from multi_domain_ids.domains import MultiDomainIDS
 
-# Load trained model
-artifact = joblib.load('models/final_model.joblib')
-model = artifact['model']
-scaler = artifact['scaler']
-feature_columns = artifact['feature_columns']
-threshold = artifact['threshold']  # learned from the 2024 validation split
-
-# Prepare your feature matrix (shape: n_samples × 17)
-X = ...  # Your network traffic features
-
-# Scale features
-X_scaled = scaler.transform(X)
-
-# Get predictions
-probs = model.predict_proba(X_scaled)[:, 1]
-predictions = (probs >= threshold).astype(int)  # 1=Attack, 0=Normal
-
-# With confidence scores
-for i, (pred, prob) in enumerate(zip(predictions, probs)):
-    if pred == 1:
-        print(f"Sample {i}: ATTACK (confidence={prob:.4f})")
-    else:
-        print(f"Sample {i}: NORMAL (confidence={1-prob:.4f})")
+ids = MultiDomainIDS()
+ids.fit_demo()
+summary = ids.predict({
+    "network": {"Flow Duration": 1.2, "Total Fwd Packets": 10, "Total Backward Packets": 5},
+    "sql": "SELECT * FROM users WHERE username = 'admin' OR 1=1",
+    "host": {"cpu_usage": 0.9, "memory_usage": 0.8},
+    "identity": {"failed_logins": 5, "privilege_escalation": 1},
+    "dns": {"query_length": 40, "is_malicious_tld": 1},
+})
+print(summary)
 ```
 
-### 3. Replay labeled flows as a live stream for Wazuh
+## Alert and Wazuh integration
 
-The demo pipeline now supports sequential replay into a Wazuh-monitored JSONL file:
+`MultiDomainDetectionService` uses the saved network model's own threshold and can use a locally trained SQLi model for the dataset's 26 numeric feature columns. `AlertProcessor` normalizes model outputs, optionally enriches source/destination IPs using the preserved TI providers, creates deterministic explanations and evidence-based severity, correlates suspicious events sharing an entity, and appends JSONL records through `JsonlAlertSink`.
 
-```bash
-python live_traffic_simulator.py --scenario mixed --delay 0.5 --output logs/live_security_events.jsonl
+The SQLi dataset's raw-query feature definitions could not all be verified from source data, so SQLi inference requires the original 26-feature schema; no guessed raw-query feature extractor is included. Only the network and SQLi paths have actual trained models. Other domain pipelines are demo-only.
+
+### Run the existing live traffic simulator
+
+The simulator replays the existing labeled CICIDS-format or SQLi CSV data through
+`NetworkSecurityPipeline` / `SqliModel`, then through `AlertProcessor` and
+`JsonlAlertSink`. It does not create a separate detector or convert scenario
+labels directly into alert predictions.
+
+```powershell
+python simulation.py `
+  --scenario mixed `
+  --limit 100 `
+  --delay 0.5
 ```
 
-Useful scenarios are `mixed`, `portscan`, `ddos`, `dos`, and `bruteforce`. The simulator writes canonical security events that the Wazuh agent can watch through a `localfile` entry.
+The default JSONL path is `C:\ProgramData\MultiDomainIDS\ids_alerts.jsonl`,
+which is also the example Wazuh agent `localfile` path. Use `--overwrite` only
+when intentionally truncating that file. Stop a running replay with `Ctrl+C`;
+use `--limit` or `--target-alerts` for bounded runs.
 
-### 4. Capture live packets
+```powershell
+# Bounded simulation
+python simulation.py --scenario attackburst --target-alerts 20 --delay 0.2
 
-Install Wireshark/TShark on the capture host, then run with an interface visible to
-the current user. Flows are closed after five seconds of inactivity and only then
-sent to the model:
+# Replay actual 26-feature SQLi rows
+python simulation.py --scenario sqli --data "C:\Users\ISHITA DUBEY\Downloads\Normal &Malicious SQLi.csv" --limit 100 --delay 0.2
 
-```bash
-python live_capture.py --interface eth0 --output logs/live_security_events.jsonl
+# Inspect generated records
+Get-Content "C:\ProgramData\MultiDomainIDS\ids_alerts.jsonl" -Tail 20
 ```
 
-On Windows, use the interface name reported by `tshark -D`. The capture process
-needs permission to read packets; the IDS itself does not require administrator
-privileges after capture permissions are configured.
+The source label is preserved separately as `simulation_ground_truth`; it is
+not used as model prediction. Supported network rows use
+`models/final_model.joblib`; supported SQLi rows use
+`models/sqli_model.joblib`. IP addresses and protocol fields are omitted when
+the source dataset does not provide them rather than being invented.
 
-### 5. Compare model families
+The local SQLi evaluation used a 20% `GroupShuffleSplit` holdout by exact feature vector. It excluded 136 rows from five feature-vector groups with conflicting labels, leaving 51,106 training rows and 12,930 test rows. Measured on that split: accuracy 0.998685, precision 0.998031, recall 0.999737, F1 0.998883, ROC AUC 0.999984, and average precision 0.999988; confusion matrix (Normal, Malicious) was `[[5309, 15], [2, 7604]]`. These are dataset-specific holdout results, not evidence of real-world generalization. The model artifact is local at `models/sqli_model.joblib` and ignored by Git; evaluation details are in [dataset_manifest.json](dataset_manifest.json).
 
-Run the reproducible 2024 benchmark on a stratified sample:
+See [docs/BEGINNER_GUIDE.md](docs/BEGINNER_GUIDE.md) for environment-variable setup, the JSONL event contract, and Wazuh agent/manager configuration steps. Example files are in [wazuh/](wazuh/). The Windows agent service is running, but its protected configuration could not be read and no connection to the manager ports was observed; decoder field extraction, rule matches, and end-to-end delivery remain unverified. A successful JSONL write is not evidence that Wazuh received the event.
 
-```bash
-python scripts/compare_models_2024.py --max-rows 100000
+The full LANL auth stream can be processed without extracting it:
+
+```powershell
+python -m multi_domain_ids.cli dataset-inventory
+python -m multi_domain_ids.cli process-auth `
+  --dataset "C:\Users\ISHITA DUBEY\Downloads\auth.txt.gz" `
+  --redteam "C:\Users\ISHITA DUBEY\Downloads\redteam.txt.gz" `
+  --output-dir "D:\projects\Multi-Domain-Hybrid-IDS\artifacts"
 ```
 
-The report is written to `logs/model_comparison_2024.json`. Every emitted attack
-event has a `risk.priority` (`P1` through `P4`) and a `workflow.status` of
-`PENDING_REVIEW`; no network-blocking action is taken automatically.
+The command uses chunked reads, a restart checkpoint, and compact aggregate
+outputs. Dataset paths and output location can be overridden with environment
+variables documented in [`.env.example`](.env.example); that template is not
+loaded automatically.
 
-### 6. Train on Your Own Data
+Threat-intelligence keys are read from environment variables (`ABUSEIPDB_API_KEY`, `VIRUSTOTAL_API_KEY`, `OTX_API_KEY`, `OPENCTI_URL`, and `OPENCTI_API_KEY`). Do not put keys in source code, alert records, or Wazuh configuration. Enable live lookups with `THREAT_INTEL_ENABLED=true`; provider enable flags and TTL/timeout options are documented in the beginner guide.
 
-```bash
-python train_model.py \
-    --data path/to/your/data.csv \
-    --labels path/to/labels.csv \
-      --label Label \
-    --out models/my_model.joblib \
-    --stack \
-    --calibrate \
-    --scale-pos-weight \
-    --recall-weight 0.5 \
-    --f1-weight 0.2 \
-    --fp-penalty 0.3
+## Dataset guidance
+
+- See [docs/DATASET_INVENTORY.md](docs/DATASET_INVENTORY.md) and [dataset_manifest.json](dataset_manifest.json) for the recursive Downloads inventory, exact source paths, schemas, label distributions, and processing status.
+- `load_cicids2017_csv` selects only the legacy model's ordered 17 features and rejects labels outside the CICIDS2017 label set. The located `train_sample.csv` has 200,000 rows, only BENIGN/DDoS labels, and three missing `Flow Bytes/s` values; the loader preserves those values as missing rather than silently replacing them with zero. The full CICIDS2017 corpus was not found.
+- The Downloads `train_sample.csv` matches the tracked sample in the old project after line-ending normalization. This establishes local sample lineage, not its original official CICIDS source.
+- `load_sqli_csv` reads the combined SQLi file using its own 26 numeric columns, accepts only the observed Normal/Malicious labels, and keeps query text separate from model features. The audited file has 64,172 rows and no missing or non-numeric feature values.
+- `iter_ton_iot_csv` reads one ToN-IoT CSV at a time in chunks. Each file retains its own columns; network, IoT, and Linux tables are never merged into one feature schema. The loader excludes `label` and `type`, validates binary labels, checks known type values, and rejects label/type disagreements.
+- `iter_lanl_chunks` validates the positional auth, proc, DNS, flows, and redteam schemas against local sample records and maps the documented `?`/blank missing-value markers to nulls. `process-auth` streams `auth.txt.gz`, checkpoints aggregate counts, logs wrong-width rows, and can associate events with red-team annotations using exact user/computer keys and a bounded time window. A full stream must complete before full-file integrity or row counts are claimed.
+- All 20 available processed ToN-IoT CSV members inside `OneDrive_2026-11-13.zip` passed byte-size and CRC32 checks against their ZIP data descriptors; the strict loader also matched every member's row, label, and type counts to the manifest. The archive itself has no standard ZIP end-of-central-directory record, Python's `zipfile` rejects it, and Windows `tar.exe` reports a truncated input while scanning it. Thus the verified CSV members are a usable, incomplete subset, not proof that every archive entry is intact.
+- Training readiness: SQLi has a measured local holdout model for the 26 numeric feature schema only; the verified ToN-IoT members are conditional candidates that must remain schema-separated; the CICIDS sample is not a substitute for the full dataset and has missing feature values; LANL flows/DNS have no labels, redteam is event annotations only, auth processing is available but a full run must be separately recorded, and no production host/identity/DNS/IoT model is claimed.
+- Loaders only parse and preprocess the available datasets; they do not train models or generate synthetic training data. Large datasets and model artifacts remain outside Git.
+- The copied provider implementation remains isolated from the old project. Its original failure-isolation and cache behavior are preserved; tests use mocked HTTP responses only.
+
+### Dataset loader example
+
+```python
+from multi_domain_ids.dataset_loaders import (
+    iter_lanl_chunks,
+    iter_ton_iot_csv,
+    load_cicids2017_csv,
+    load_sqli_csv,
+)
+
+cicids = load_cicids2017_csv(r"C:\path\to\train_sample.csv")
+sqli = load_sqli_csv(r"C:\path\to\Normal &Malicious SQLi.csv")
+for chunk in iter_ton_iot_csv(r"C:\path\to\Network_dataset_1.csv"):
+    print(chunk.features.shape, chunk.labels.value_counts().to_dict())
+for chunk in iter_lanl_chunks("dns", r"C:\path\to\dns.txt.gz"):
+    print(chunk.shape)
 ```
 
-## Model Files
+The CSV and gzip readers use pandas (already required) and Python's standard library. The preserved live threat-intelligence providers use the declared `requests` dependency.
 
-- **`models/final_model.joblib`** (16.7 MB): Production model artifact
-  - 5 base estimators (fitted & calibrated)
-  - Stacking meta-learner
-  - RobustScaler
-  - Optimal decision threshold (0.210)
-  
-- **`models/evaluation_results.json`**: Full training metrics
-- **`SIMULATION_TEST_REPORT.md`**: Test results on 500 samples
+## Notes
 
-## Model Architecture
-
-```
-Hybrid 5-Estimator Soft-Voting Ensemble with Stacking
-├── lgbm_fast (LightGBM, 400 trees, shallow)
-├── lgbm_deep (LightGBM, 600 trees, deep)
-├── rf (RandomForest, 150 trees)
-├── et (ExtraTreesClassifier, 150 trees)
-└── sgd_cal (SGD with Isotonic Calibration)
-
-Weights: [4.0, 3.0, 1.5, 1.0, 0.8]
-
-Pipeline:
-1. Feature scaling (RobustScaler)
-2. Parallel base estimator predictions
-3. Probability calibration (IsotonicRegression)
-4. Stacking via LogisticRegression meta-learner
-5. Threshold-based final classification (threshold=0.210)
-```
-
-## Command-Line Options
-
-```
-python train_model.py --help
-
-  --data PATH              Path to CSV training data (required)
-  --labels PATH            Optional separate CSV with one label per data row
-  --label COLUMN           Label column name (auto-detected if omitted)
-  --max-rows N             Limit rows via stratified sampling (for quick testing)
-  --out PATH               Output model path (default: models/final_model.joblib)
-  --gpu                    Enable GPU training for LightGBM
-  --balance-ratio R        Undersample negatives to achieve ratio (0 < R < 1)
-  --recall-weight W        Recall weight for threshold optimization (default 0.5)
-  --f1-weight W            F1 weight for threshold optimization (default 0.2)
-  --fp-penalty P           FP rate penalty for threshold optimization (default 0.3)
-  --stack                  Enable stacking meta-learner
-  --calibrate              Enable probability calibration
-  --scale-pos-weight       Use LightGBM scale_pos_weight (cost-sensitive)
-```
-
-## Test Results
-
-### Simulation Test (500 samples: 96 attacks + 404 benign)
-
-| Attack Type | Detected | Rate | Avg Confidence |
-|-------------|----------|------|-----------------|
-| DDoS | 20/20 | 100% | 0.964 |
-| DoS Hulk | 38/38 | 100% | 0.869 |
-| PortScan | 30/30 | 100% | 0.952 |
-| FTP-Patator | 2/2 | 100% | 0.918 |
-| DoS variants | 6/6 | 100% | 0.858+ |
-| **BENIGN** | 8/404 | 2.0% | 0.057 |
-
-**Perfect attack detection (100% recall) with minimal false alarms (1.98% FPR).**
-
-See [SIMULATION_TEST_REPORT.md](SIMULATION_TEST_REPORT.md) for detailed analysis.
-
-## Dataset Format
-
-Your CSV should contain 17+ features matching the CICIDS schema:
-
-**Required Features** (17 minimum):
-- Flow Duration
-- Total Fwd/Backward Packets
-- Packet Length Mean/Std/Min/Max
-- Flow Bytes/s, Flow Packets/s
-- IAT Mean/Std/Max/Min
-- Forward/Backward Packet Statistics
-- TCP Flags (SYN, FIN, RST, etc.)
-
-**Label Column**:
-- "BENIGN" or "NORMAL" = 0 (normal traffic)
-- Any other value = 1 (attack)
-
-See `data/README.md` for details.
-
-## File Structure
-
-```
-Hybrid-Threat-detection-ids/
-├── train_model.py              # Main training pipeline
-├── feature_extractor.py        # CICIDS feature definitions
-├── simulation.py               # Inference script
-├── models/
-│   ├── final_model.joblib      # Production model (16.7 MB)
-│   └── evaluation_results.json # Training metrics
-├── data/
-│   ├── combined.csv            # Full training data (2.8M rows)
-│   ├── simulation_data.csv     # Test set (500 samples)
-│   └── README.md
-├── README.md                   # This file
-└── SIMULATION_TEST_REPORT.md   # Test results
-```
-
-## Performance Notes
-
-- **Training**: ~4 minutes on 2.8M samples (24-core CPU)
-- **Inference**: ~5 seconds for 566k samples (batch)
-- **Model Size**: 16.7 MB (compressed)
-- **RAM**: ~2-3 GB during training
-
-## References
-
-Trained on CICIDS2017 dataset:
-- Sharafaldin, I., Lashkari, A. H., & Ghorbani, A. A. (2018). *"Toward Generating a New Intrusion Detection Dataset and Intrusion Traffic Characterization."* ICISSP.
-
-## License
-
-MIT License - See LICENSE file for details.
-
----
-
-**Status**: Production-Ready  
-**Version**: 1.0 (Stacking + Calibration + LightGBM)  
-**Last Updated**: May 2026
-```
-
-Notes:
-- The interface will fall back to simulation if live capture fails and fallback is enabled.
-- Alerts are JSON lines and can be forwarded to syslog.
-
-## Threat Intelligence Part 1
-
-Threat intelligence foundation code lives in `threat_intelligence/` and is separate from the ML inference path. It provides normalized, independently enabled AbuseIPDB, VirusTotal, AlienVault OTX, and configurable OpenCTI providers, plus a provider/IP in-memory cache and failure-isolated service. Copy `.env.example` to `.env` to configure credentials and toggles. OpenCTI is disabled by default and has mocked coverage only unless an operator configures a real server.
-
-Simulation alerts preserve optional `source_ip`, `destination_ip`, `source_port`, `destination_port`, and `protocol` metadata using common column aliases. These values are alert metadata only and are not ML features. Part 2 adds source-aware exact IOC matching, reputation aggregation, deterministic threat confidence, severity, explanation factors, and IP-scoped provider results while preserving the ML `confidence` field. The formula and thresholds are documented in [docs/THREAT_INTELLIGENCE.md](docs/THREAT_INTELLIGENCE.md). Automated coverage is mocked; live API verification is not claimed.
-
-## Model Loading Compatibility
-
-The existing `models/final_model.joblib` was preserved unchanged. Its pickle contains one legacy reference, `_loss.CyHalfBinomialLoss`, while current scikit-learn exposes the identical class as `sklearn._loss._loss.CyHalfBinomialLoss`. `model_loader.py` applies a temporary, exact class mapping only during `joblib.load()`; it does not modify site-packages, fabricate `_loss.py`, retrain, or rewrite the artifact. The verified environment is Python 3.12.10 or 3.14.2 with `scikit-learn==1.9.0`, `lightgbm==4.7.0`, and `joblib==1.5.3`. Both `.venv` and `.venv312` load the artifact and execute predictions with this loader.
+This is a production-style starter implementation rather than a claim of benchmark parity with the original pipeline on the full CICIDS2017 corpus. The full evaluation requires the downloaded datasets and a machine with enough memory to train the network ensemble over those data volumes.
